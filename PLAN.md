@@ -7,6 +7,9 @@ Its first user is the pw-dashboard **Phone OTP → Bluetooth** tab: tests read
 one-time codes without a USB cable or USB debugging. The dashboard side is
 done (branch `bluetooth-otp`, commit `baf5218`).
 
+A **Wi-Fi mode** is planned next (section 11): the same SMS over TLS on the
+local network, held by the dashboard's server instead of a browser tab.
+
 Nothing in the app is tied to pw-dashboard: no dashboard name, no dashboard
 logic. Any program that speaks the protocol below can use it (section 10).
 
@@ -238,3 +241,122 @@ change.
 - **Compatibility:** changes to the protocol stay backward compatible within
   a `protocol` number: new JSON fields may appear, and clients ignore fields
   they do not know.
+
+## 11. Wi-Fi mode (planned)
+
+Status: **planned, not built.** Bluetooth stays; Wi-Fi is a second way to
+reach the same computers, chosen per computer. Protocol details are in
+`PROTOCOL.md` → *Wi-Fi (planned)*.
+
+### 11.1 Why
+
+- **No browser tab needed.** Over Bluetooth the link lives in a Chrome tab
+  (Web Bluetooth). Over Wi-Fi the pw-dashboard **server** holds the link, so
+  tests get OTPs with every tab closed, including runs started from a
+  terminal (the dashboard server must still run).
+- **Range and steadiness:** anywhere on the same network, no BLE supervision
+  timeouts, no Chrome GATT cache.
+- **Not adb:** no Developer options, no Wireless debugging pairing, no port
+  that changes on every reboot.
+
+### 11.2 Decisions
+
+| Topic | Decision | Why |
+|---|---|---|
+| Who is the server | **The phone** listens; the computer connects to it | The dashboard keeps listening on 127.0.0.1 only and opens no port on the Mac |
+| Transport | **TLS 1.3 over TCP**, one JSON object per line (`\n`), the same SMS lines as Bluetooth | Android has no WebSocket server and the app takes no third-party libraries; Node (`tls`) and Python (`ssl`) speak it with the standard library. Browsers cannot connect directly: that is fine, the dashboard's server does |
+| Port | Any free port, announced over mDNS; the last address is remembered | No fixed port to clash; mDNS finds it again after an IP change |
+| Discovery | Android `NsdManager` registers `_smsbridge._tcp` with TXT `v` (protocol), `id` (key fingerprint, first 16 hex), `name` (device) | Platform API; clients find the phone by name, not by IP |
+| Fallback | Manual `IP:port` entry on the computer | Some networks block mDNS |
+| Phone identity | An EC P-256 key made once in the **Android Keystore** (never leaves the phone), with its self-signed certificate | Clients pin its SHA-256 fingerprint: no certificate authority, no warnings, no man in the middle after pairing |
+| Pairing | The app shows a **6-digit code** (2 minutes, one use) and a **check code** (6 characters from the key fingerprint). The computer's screen shows the check code it sees; the user compares both and types the 6 digits | The computer has no camera for a QR code; comparing the check code is what stops a spoofed phone on the network during pairing |
+| After pairing | The phone gives the computer a 32-byte **token** (kept on the phone as a SHA-256 hash only) | Each later connection sends the token; Remove in the app revokes it |
+| Approval | Same as Bluetooth: the first time a computer pairs, the app asks "Send SMS to <name>?" | One model for both transports |
+| Liveness | `ping` / `pong` lines every 15 s; 2 missed = link lost; the client reconnects (1, 2, 4, 8, then every 15 s) | Catches Wi-Fi sleep and roaming fast |
+| Backlog | The same one (2 minutes, at most 20), shared with Bluetooth; flushed to whichever approved computer comes first | Nothing new to learn |
+
+### 11.3 How the app changes
+
+- **`WifiServer.kt`** (new): `SSLServerSocket` from the Keystore key, one
+  thread per client (few clients), reads `hello`/`pair`/`pong`, writes
+  `info`/`sms`/`ping`. SMS go through the same `submit()` → per-computer
+  delivery tracking (the test dialog reports Wi-Fi computers too).
+- **`NsdAnnouncer.kt`** (new): registers and unregisters the service with
+  the bridge; re-registers when the network changes.
+- **Service:** starts Wi-Fi alongside Bluetooth when **Wi-Fi** is on in the
+  app (a switch; on by default only when the phone is on Wi-Fi). Holds a
+  `WifiLock` while a computer is connected so the screen-off phone keeps
+  Wi-Fi up.
+- **Screen:**
+  - Status card: "Connected" lists computers by transport
+    ("Mac · Wi-Fi", "Mac · Bluetooth").
+  - **Pair a computer over Wi-Fi**: shows the 6-digit code, the check code
+    and a 2-minute countdown.
+  - Computers: transport shown; **Remove** also revokes the Wi-Fi token.
+  - Address line: `192.168.1.2:41234` for manual entry.
+- **Permissions:** `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`,
+  `WAKE_LOCK`. No new runtime prompt on Android 13. The foreground service
+  keeps type `connectedDevice`.
+- **Storage:** paired computers in the existing prefs (id, name, token hash,
+  paired at, last seen).
+
+### 11.4 How pw-dashboard changes
+
+| Area | Change | Files |
+|---|---|---|
+| Source | New `app-wifi` ("Wi-Fi (SMS Bridge app)"); the adb one is shown as "Wi-Fi (adb)". Saved settings keep working | `src/shared/otp.ts` |
+| Discovery | Browse `_smsbridge._tcp` (dependency: `multicast-dns`, small, no native code) plus manual `IP:port` | new `src/server/appWifi.ts` |
+| Link | `tls.connect` with the fingerprint pinned (`checkServerIdentity`), `hello` with the token, JSON lines in, ping/pong, reconnect loop | `appWifi.ts` |
+| Pairing | Routes: list phones found, pair (code), unpair, status. Pairing (phone id, name, fingerprint, token) saved in the data folder with mode 0600: the first secret the dashboard stores | `src/server/app.ts`, new `appWifiPairing.ts` |
+| Inbox | Wi-Fi SMS go into the same in-memory inbox as Bluetooth, tagged with the transport, so Try it, Received, History work unchanged | `bt-inbox.ts` → app inbox, `app.ts` |
+| Tests | Read app SMS from the dashboard as Bluetooth does; `PW_DASHBOARD_OTP_APP` added, `PW_DASHBOARD_OTP_BT` kept | `src/otp/index.ts` |
+| Page | Fourth row in Connections with Pair / Manage, a pairing dialog (phones found, check code, 6-digit code), status banner, Read SMS from option, History and CSV connection value | `PhoneOtpPage.tsx`, `src/web/lib/api.ts` |
+| Docs | Setup, security (stored token, same network only), CHANGELOG | `README.md`, `CHANGELOG.md` |
+
+Unchanged: `receiveOtp` / `waitForOtp` / `smsMark`, OTP settings fields,
+History, USB, adb Wi-Fi and Bluetooth.
+
+### 11.5 Security
+
+- Encrypted always (TLS 1.3); the phone's key never leaves the Keystore.
+- Only paired, approved computers get SMS; an unknown or revoked token gets
+  `{"type":"error","code":"unauthorized"}` and the socket closes.
+- Pairing needs the code shown on the phone (2 minutes, one use, 5 wrong
+  tries end it). The check code comparison guards against a spoofed phone on
+  the network; the plan accepts the risk of a user who skips it on a hostile
+  network, and the README says so.
+- The token on the computer is a secret: stored 0600 in the dashboard's data
+  folder, never logged, never sent to the browser.
+- The phone listens only while the bridge runs and Wi-Fi mode is on.
+
+### 11.6 Milestones
+
+| # | What | Done when |
+|---|---|---|
+| W1 | Keystore key + `SSLServerSocket` + `info` line | `openssl s_client -connect <phone>:<port>` completes TLS 1.3 and shows the fingerprint the app shows |
+| W2 | mDNS announcement | `dns-sd -B _smsbridge._tcp` on the Mac lists the phone; it comes back after Wi-Fi off/on |
+| W3 | Pairing + token + approval | A Python script pairs with the code, reconnects with the token; a wrong token is refused; Remove revokes |
+| W4 | SMS lines + ping/pong + delivery tracking + backlog | The test SMS reaches the script; the dialog says Sent; Wi-Fi off on the Mac: the dialog says why it failed |
+| W5 | Screen: Wi-Fi switch, pairing view, transport in status and Computers | Screenshots on the Redmi |
+| W6 | Dashboard: discovery, pairing dialog, link, inbox | Pair from Connections; Try it shows the test code with every other tab closed |
+| W7 | Dashboard: source, settings, History, banner, docs | A Playwright test with `receiveOtp` and `source: 'app-wifi'`, started from the dashboard, passes with no dashboard tab open |
+| W8 | Robustness | Screen off 10 min, phone IP change, dashboard restart: the link comes back by itself and an SMS still arrives |
+
+### 11.7 Risks and open points
+
+- **Keystore key for a TLS server:** using an AndroidKeyStore key through
+  `KeyManagerFactory` for `SSLServerSocket` must be checked on the Redmi
+  (W1). Fallback: a key generated in software and stored encrypted with a
+  Keystore key.
+- **Client isolation:** office and guest Wi-Fi often block phone↔computer
+  traffic; nothing to do but say so (and fall back to Bluetooth or USB).
+- **Doze and HyperOS:** Wi-Fi may sleep with the screen off. The `WifiLock`,
+  the battery exemption and the Xiaomi settings already in the app should
+  hold; W8 checks it.
+- **mDNS blocked:** manual `IP:port`; the dashboard also tries the last known
+  address first.
+- **Android 17 local network permission:** apps targeting it will need a
+  runtime permission for LAN access. Not needed at `targetSdk 36`; revisit
+  when raising it.
+- **Open question:** should Wi-Fi be on by default, or only after the user
+  turns it on? The plan says on by default when the phone is on Wi-Fi.

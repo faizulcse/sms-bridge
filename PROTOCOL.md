@@ -42,6 +42,43 @@ Warn the user if `protocol` is higher than the version you were written for.
 - SMS that arrive while no approved client listens are kept for 2 minutes
   (at most 20), then sent to the next client that subscribes.
 
+## Wi-Fi (planned)
+
+**Planned, not in the app yet** (see `PLAN.md` section 11). Same SMS lines as
+Bluetooth, over TLS on the local network. The phone is the server.
+
+### Finding the phone
+
+- mDNS service `_smsbridge._tcp` with TXT records:
+  - `v`: protocol version (`1`).
+  - `id`: first 16 hex of the SHA-256 fingerprint of the phone's certificate.
+  - `name`: the device name (`Redmi Note 11`).
+- Or the `IP:port` the app shows.
+
+### Connection
+
+- TLS 1.3. The certificate is self-signed: check its SHA-256 fingerprint
+  against the one you saved at pairing (or, before pairing, against the
+  check code the user compares), not against a certificate authority.
+- Then UTF-8 JSON objects, one per line ending in `\n`, both ways. Every
+  object has a `type`. Ignore types and fields you do not know.
+
+| Direction | Line | When |
+|---|---|---|
+| client → phone | `{"type":"pair","code":"482913","name":"Office Mac"}` | First time. `code` is the 6-digit code the app shows (2 minutes, one use, 5 tries) |
+| phone → client | `{"type":"paired","id":"c1f0…","token":"<base64url, 32 bytes>"}` | The code was right. Keep `token` secret; the app now asks the user to allow the computer |
+| client → phone | `{"type":"hello","token":"…","name":"Office Mac"}` | Every later connection, first line |
+| phone → client | `{"type":"info","app":"sms-bridge","version":"1.1.0","protocol":1,"device":"Redmi Note 11","approved":true}` | After `paired` or a valid `hello`. `approved` false: wait, SMS come once the user allows |
+| phone → client | `{"type":"sms","from":"MyBank","body":"Your login code is 482913","at":1765700000000}` | Each SMS, same fields and limits as over Bluetooth |
+| both | `{"type":"ping"}` → `{"type":"pong"}` | The phone pings every 15 s; 2 missed pongs close the link. Clients may ping too |
+| phone → client | `{"type":"error","code":"unauthorized"}` | Bad or revoked token, wrong or expired code; the socket closes. Other codes: `pairing_closed`, `too_many_tries`, `protocol` |
+
+### Access
+
+- Pairing needs the code on the phone's screen, and the user's Allow
+  (like the Bluetooth approval). **Remove** in the app revokes the token.
+- The backlog (2 minutes, at most 20) is shared with Bluetooth.
+
 ## Examples
 
 Web Bluetooth (Chrome or Edge, from a click):
