@@ -42,10 +42,11 @@ Warn the user if `protocol` is higher than the version you were written for.
 - SMS that arrive while no approved client listens are kept for 2 minutes
   (at most 20), then sent to the next client that subscribes.
 
-## Wi-Fi (planned)
+## Wi-Fi
 
-**Planned, not in the app yet** (see `PLAN.md` section 11). Same SMS lines as
-Bluetooth, over TLS on the local network. The phone is the server.
+App 1.1.0 and later (see `PLAN.md` section 11), when **Connect over** is
+Wi-Fi (the default). Same SMS lines as Bluetooth, over TLS on the local network.
+The phone is the server.
 
 ### Finding the phone
 

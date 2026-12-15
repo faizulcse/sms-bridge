@@ -5,14 +5,31 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 
-/** A computer connected to the phone's GATT server. */
+/** How computers reach the phone: Connect over on the screen. One at a time: Wi-Fi (the default) or Bluetooth. */
+enum class Transport(val wifi: Boolean, val bluetooth: Boolean, val label: String) {
+    WIFI(true, false, "Wi-Fi"),
+    BLUETOOTH(false, true, "Bluetooth"),
+}
+
+/**
+ * A computer connected to the phone, over Bluetooth (address: its Bluetooth address) or Wi-Fi (address: "wifi:<id>",
+ * the id it got at pairing). [where]: how to tell it apart on the screen (Bluetooth address, or the IP it came from).
+ */
 data class Client(
     val address: String,
     val name: String,
     val subscribed: Boolean = false,
     val approved: Boolean = false,
     val mtu: Int = 23,
+    val wifi: Boolean = false,
+    val where: String = address,
 )
+
+/** Pairing over Wi-Fi in progress: the code to type on the computer, and until when it works. */
+data class Pairing(val code: String, val until: Long)
+
+/** A computer paired over Wi-Fi. Only a hash of its token is kept. */
+data class WifiComputer(val id: String, val name: String, val tokenHash: String, val approved: Boolean)
 
 data class Recent(val from: String, val at: Long, val status: String)
 
@@ -42,6 +59,14 @@ data class BridgeState(
     val sent: Int = 0,
     val queued: Int = 0,
     val missedWhileStopped: Int = 0,
+    val transport: Transport = Transport.WIFI,
+    /** Wi-Fi: listening; the address computers can type; whether the phone is on Wi-Fi at all. */
+    val wifiListening: Boolean = false,
+    val wifiAddress: String? = null,
+    val onWifi: Boolean = false,
+    /** The first 6 hex of the phone's key fingerprint, compared on the computer at pairing. */
+    val checkCode: String? = null,
+    val pairing: Pairing? = null,
 )
 
 /** The bridge's state, shared by the service, the SMS receiver and the screen (one process). */
@@ -88,4 +113,28 @@ class Prefs(context: Context) {
 
     fun forget(address: String) =
         p.edit().putStringSet("approved", (approved - address).map { "${it.key}|${it.value}" }.toSet()).apply()
+
+    /** Connect over: Wi-Fi unless Bluetooth was chosen. An old "BOTH" (no longer offered) reads as Wi-Fi. */
+    var connectOver: Transport
+        get() = Transport.entries.find { it.name == p.getString("connectOver", null) } ?: Transport.WIFI
+        set(v) = p.edit().putString("connectOver", v.name).apply()
+
+    /** Computers paired over Wi-Fi. Stored as "id|approved|tokenHash|name". */
+    val wifiComputers: List<WifiComputer>
+        @Synchronized get() = p.getStringSet("wifiComputers", emptySet())!!.mapNotNull {
+            val f = it.split('|', limit = 4)
+            if (f.size < 4) null else WifiComputer(f[0], f[3], f[2], f[1] == "1")
+        }.sortedBy { it.name.lowercase() }
+
+    @Synchronized
+    fun saveWifi(c: WifiComputer) {
+        val rest = wifiComputers.filter { it.id != c.id } + c
+        p.edit().putStringSet("wifiComputers", rest.map { "${it.id}|${if (it.approved) 1 else 0}|${it.tokenHash}|${it.name}" }.toSet()).apply()
+    }
+
+    @Synchronized
+    fun forgetWifi(id: String) {
+        val rest = wifiComputers.filter { it.id != id }
+        p.edit().putStringSet("wifiComputers", rest.map { "${it.id}|${if (it.approved) 1 else 0}|${it.tokenHash}|${it.name}" }.toSet()).apply()
+    }
 }

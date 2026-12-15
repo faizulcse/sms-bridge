@@ -138,6 +138,9 @@ class GattServer(
         conns[address]?.let { server?.cancelConnection(it.device) }
     }
 
+    /** How many approved computers have notifications on now. */
+    fun listeningCount(): Int = conns.values.count { it.client.subscribed && it.client.approved }
+
     /**
      * Queues [line] for every approved, subscribed computer; returns how many. [onDone], if given, hears on the main
      * thread which computers got every chunk and why the others did not (only when there was at least one).

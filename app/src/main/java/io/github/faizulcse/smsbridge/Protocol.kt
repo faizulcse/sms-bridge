@@ -26,6 +26,25 @@ object Protocol {
     fun info(version: String, device: String): String =
         "{\"app\":\"sms-bridge\",\"version\":${quote(version)},\"protocol\":$VERSION,\"device\":${quote(device)}}"
 
+    // --- Wi-Fi (PROTOCOL.md, Wi-Fi): JSON lines with a "type", over TLS ---------------------------------------------
+
+    /** mDNS service type the phone announces. */
+    const val WIFI_SERVICE_TYPE = "_smsbridge._tcp"
+    /** The longest line a computer may send; longer ones close the link. */
+    const val WIFI_MAX_LINE = 4096
+
+    fun wifiSms(from: String, body: String, at: Long): String = "{\"type\":\"sms\"," + smsLine(from, body, at).substring(1)
+
+    fun wifiInfo(version: String, device: String, approved: Boolean): String =
+        "{\"type\":\"info\"," + info(version, device).substring(1).dropLast(1) + ",\"approved\":$approved}\n"
+
+    fun wifiPaired(id: String, token: String): String = "{\"type\":\"paired\",\"id\":${quote(id)},\"token\":${quote(token)}}\n"
+
+    fun wifiError(code: String): String = "{\"type\":\"error\",\"code\":${quote(code)}}\n"
+
+    const val WIFI_PING = "{\"type\":\"ping\"}\n"
+    const val WIFI_PONG = "{\"type\":\"pong\"}\n"
+
     /** The first [max] UTF-16 units of [s] (as JavaScript's slice counts), never half of a surrogate pair. */
     fun clip(s: String, max: Int): String {
         if (s.length <= max) return s

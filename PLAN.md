@@ -7,8 +7,9 @@ Its first user is the pw-dashboard **Phone OTP → Bluetooth** tab: tests read
 one-time codes without a USB cable or USB debugging. The dashboard side is
 done (branch `bluetooth-otp`, commit `baf5218`).
 
-A **Wi-Fi mode** is planned next (section 11): the same SMS over TLS on the
-local network, held by the dashboard's server instead of a browser tab.
+**Wi-Fi mode** (section 11, app 1.1.0): the same SMS over TLS on the local
+network, held by the dashboard's server instead of a browser tab. Connect
+over Wi-Fi is the default.
 
 Nothing in the app is tied to pw-dashboard: no dashboard name, no dashboard
 logic. Any program that speaks the protocol below can use it (section 10).
@@ -242,9 +243,14 @@ change.
   a `protocol` number: new JSON fields may appear, and clients ignore fields
   they do not know.
 
-## 11. Wi-Fi mode (planned)
+## 11. Wi-Fi mode
 
-Status: **planned, not built.** Bluetooth stays; Wi-Fi is a second way to
+Status: **built** (app 1.1.0, pw-dashboard branch `bluetooth-otp`). W1–W7
+checked on the Redmi Note 11 (TLS 1.3 with the Keystore key, mDNS, pairing,
+wrong and reused codes refused, approval, SMS, ping/pong, Try it and History
+through the dashboard); W8 (screen off 10 min, IP change) still to do.
+Debug builds only: `am start -n io.github.faizulcse.smsbridge/.MainActivity
+--ez openPairing true` opens pairing and logs the code, for scripted checks. Bluetooth stays; Wi-Fi is a second way to
 reach the same computers, chosen per computer. Protocol details are in
 `PROTOCOL.md` → *Wi-Fi (planned)*.
 
@@ -274,6 +280,7 @@ reach the same computers, chosen per computer. Protocol details are in
 | Approval | Same as Bluetooth: the first time a computer pairs, the app asks "Send SMS to <name>?" | One model for both transports |
 | Liveness | `ping` / `pong` lines every 15 s; 2 missed = link lost; the client reconnects (1, 2, 4, 8, then every 15 s) | Catches Wi-Fi sleep and roaming fast |
 | Backlog | The same one (2 minutes, at most 20), shared with Bluetooth; flushed to whichever approved computer comes first | Nothing new to learn |
+| Default transport | **Wi-Fi**, with a **Connect over** setting: Wi-Fi or Bluetooth, one at a time | Wi-Fi needs no browser tab and no Bluetooth; the setting keeps Bluetooth for networks that block phone-to-computer traffic |
 
 ### 11.3 How the app changes
 
@@ -283,10 +290,20 @@ reach the same computers, chosen per computer. Protocol details are in
   delivery tracking (the test dialog reports Wi-Fi computers too).
 - **`NsdAnnouncer.kt`** (new): registers and unregisters the service with
   the bridge; re-registers when the network changes.
-- **Service:** starts Wi-Fi alongside Bluetooth when **Wi-Fi** is on in the
-  app (a switch; on by default only when the phone is on Wi-Fi). Holds a
-  `WifiLock` while a computer is connected so the screen-off phone keeps
-  Wi-Fi up.
+- **Connect over** (a setting on the main screen, saved in prefs):
+  - **Wi-Fi** (the default): the bridge serves computers over Wi-Fi only.
+    Bluetooth stays off, so no advertising and no Bluetooth permission
+    needed.
+  - **Bluetooth**: as before Wi-Fi existed; Wi-Fi off.
+  - Never both at once (decided: one transport at a time keeps the setup
+    and the status simple).
+  - Changing it restarts the bridge with the new choice. Already-paired
+    and approved computers stay paired on both transports.
+- **Service:** starts the transports that **Connect over** names. Holds a
+  `WifiLock` while a Wi-Fi computer is connected so the screen-off phone
+  keeps Wi-Fi up. With Wi-Fi chosen but the phone not on Wi-Fi, the status
+  card says "Not on Wi-Fi: join a network, or choose Bluetooth" and the
+  bridge waits for a network.
 - **Screen:**
   - Status card: "Connected" lists computers by transport
     ("Mac · Wi-Fi", "Mac · Bluetooth").
@@ -337,17 +354,16 @@ History, USB, adb Wi-Fi and Bluetooth.
 | W2 | mDNS announcement | `dns-sd -B _smsbridge._tcp` on the Mac lists the phone; it comes back after Wi-Fi off/on |
 | W3 | Pairing + token + approval | A Python script pairs with the code, reconnects with the token; a wrong token is refused; Remove revokes |
 | W4 | SMS lines + ping/pong + delivery tracking + backlog | The test SMS reaches the script; the dialog says Sent; Wi-Fi off on the Mac: the dialog says why it failed |
-| W5 | Screen: Wi-Fi switch, pairing view, transport in status and Computers | Screenshots on the Redmi |
+| W5 | Screen: **Connect over** (Wi-Fi default, or Bluetooth), pairing view, transport in status and Computers | Screenshots on the Redmi; switching Connect over restarts the bridge on the chosen transports |
 | W6 | Dashboard: discovery, pairing dialog, link, inbox | Pair from Connections; Try it shows the test code with every other tab closed |
 | W7 | Dashboard: source, settings, History, banner, docs | A Playwright test with `receiveOtp` and `source: 'app-wifi'`, started from the dashboard, passes with no dashboard tab open |
 | W8 | Robustness | Screen off 10 min, phone IP change, dashboard restart: the link comes back by itself and an SMS still arrives |
 
 ### 11.7 Risks and open points
 
-- **Keystore key for a TLS server:** using an AndroidKeyStore key through
-  `KeyManagerFactory` for `SSLServerSocket` must be checked on the Redmi
-  (W1). Fallback: a key generated in software and stored encrypted with a
-  Keystore key.
+- **Keystore key for a TLS server:** checked (W1): a custom
+  `X509ExtendedKeyManager` serves the AndroidKeyStore key; TLS 1.3 works
+  with Node's `tls`.
 - **Client isolation:** office and guest Wi-Fi often block phone↔computer
   traffic; nothing to do but say so (and fall back to Bluetooth or USB).
 - **Doze and HyperOS:** Wi-Fi may sleep with the screen off. The `WifiLock`,
@@ -358,5 +374,7 @@ History, USB, adb Wi-Fi and Bluetooth.
 - **Android 17 local network permission:** apps targeting it will need a
   runtime permission for LAN access. Not needed at `targetSdk 36`; revisit
   when raising it.
-- **Open question:** should Wi-Fi be on by default, or only after the user
-  turns it on? The plan says on by default when the phone is on Wi-Fi.
+- **Decided:** Wi-Fi is the default transport; **Connect over** lets the
+  user choose Bluetooth instead. Never both at once.
+- **Existing installs** start on Wi-Fi too after the update: a Bluetooth
+  user chooses Bluetooth once (approved computers are kept).

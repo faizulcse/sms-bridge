@@ -72,6 +72,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import java.util.Date
 
 class MainActivity : ComponentActivity() {
@@ -80,7 +83,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         // The bridge was on when the app was last used (the process was killed since): turn it back on.
         val prefs = Prefs(this)
-        if (prefs.wanted && BridgeService.instance == null && BridgeService.missingBluetoothPermissions(this).isEmpty()) {
+        if (prefs.wanted && BridgeService.instance == null && (!prefs.connectOver.bluetooth || BridgeService.missingBluetoothPermissions(this).isEmpty())) {
             BridgeService.start(this)
         }
         setContent { AppTheme { Surface(Modifier.fillMaxSize()) { Screen() } } }
@@ -94,7 +97,14 @@ class MainActivity : ComponentActivity() {
 
     /** Debug builds only, for automated checks: adb shell am start -n <pkg>/.MainActivity --ez sendTest true */
     private fun debugTestTrigger(intent: Intent?) {
-        if (!BuildConfig.DEBUG || intent?.getBooleanExtra("sendTest", false) != true) return
+        if (!BuildConfig.DEBUG || intent == null) return
+        // Debug builds only: --ez openPairing true opens Wi-Fi pairing and logs the code (for scripted checks).
+        if (intent.getBooleanExtra("openPairing", false)) {
+            intent.removeExtra("openPairing")
+            BridgeService.instance?.openPairing()
+            android.util.Log.i("SmsBridge", "debug: pairing code ${Bridge.state.value.pairing?.code}, check ${Bridge.state.value.checkCode}")
+        }
+        if (!intent.getBooleanExtra("sendTest", false)) return
         intent.removeExtra("sendTest")
         val body = intent.getStringExtra("body") ?: TEST_BODY
         BridgeService.instance?.submit(Sms(TEST_FROM, body, System.currentTimeMillis()), test = true)
@@ -116,9 +126,10 @@ private fun AppTheme(content: @Composable () -> Unit) {
 private fun granted(context: Context, p: String) = ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
 
 /** Runtime permissions still missing, with why each is needed. */
-private fun missingPermissions(context: Context): List<Pair<String, String>> = buildList {
+private fun missingPermissions(context: Context, transport: Transport): List<Pair<String, String>> = buildList {
     if (!granted(context, Manifest.permission.RECEIVE_SMS)) add(Manifest.permission.RECEIVE_SMS to "Receive SMS: to read messages as they arrive")
-    if (Build.VERSION.SDK_INT >= 31) {
+    // Bluetooth permissions only when Connect over uses Bluetooth.
+    if (Build.VERSION.SDK_INT >= 31 && transport.bluetooth) {
         if (!granted(context, Manifest.permission.BLUETOOTH_ADVERTISE)) add(Manifest.permission.BLUETOOTH_ADVERTISE to "Nearby devices (advertise): so computers find the phone")
         if (!granted(context, Manifest.permission.BLUETOOTH_CONNECT)) add(Manifest.permission.BLUETOOTH_CONNECT to "Nearby devices (connect): to talk to the computer")
     }
@@ -153,7 +164,8 @@ private fun Screen() {
     val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { tick++ }
     val enableBt = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { tick++ }
 
-    val missing = remember(tick) { missingPermissions(context) }
+    var transport by remember { mutableStateOf(prefs.connectOver) }
+    val missing = remember(tick, transport) { missingPermissions(context, transport) }
     val btReady = missing.none { it.first.startsWith("android.permission.BLUETOOTH") }
     val adapter = remember { context.getSystemService(BluetoothManager::class.java).adapter }
     val btOn = remember(tick, state.bluetoothOn) { adapter?.isEnabled == true }
@@ -164,6 +176,7 @@ private fun Screen() {
     // Send a test SMS opens a preview first; nothing is sent until Send.
     var testPreview by remember { mutableStateOf(false) }
     if (testPreview) TestSmsDialog(state, onDismiss = { testPreview = false })
+    state.pairing?.let { PairingDialog(state, it) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
@@ -172,26 +185,63 @@ private fun Screen() {
     ) {
         item {
             Text("SMS Bridge", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-            Text("Passes this phone's SMS to computers over Bluetooth LE.", style = MaterialTheme.typography.bodyMedium)
+            Text("Passes this phone's SMS to your computers over Wi-Fi or Bluetooth LE.", style = MaterialTheme.typography.bodyMedium)
         }
 
         item { ConnectionStatus(state, btOn) }
 
         item {
+            Section("Connect over") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Transport.entries.forEach { t ->
+                        FilterChip(
+                            selected = transport == t,
+                            onClick = {
+                                transport = t
+                                BridgeService.instance?.applyTransport(t) ?: run { prefs.connectOver = t }
+                            },
+                            label = { Text(t.label + if (t == Transport.WIFI) " (default)" else "") },
+                            leadingIcon = if (transport == t) ({ Text("✓") }) else null,
+                        )
+                    }
+                }
+                Text(
+                    "One at a time. " + when (transport) {
+                        Transport.WIFI -> "Computers on the same Wi-Fi network pair once with a code. No Bluetooth needed."
+                        Transport.BLUETOOTH -> "Computers nearby connect over Bluetooth LE (Chrome or Edge, from the dashboard)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+
+        item {
             Section("Status") {
                 val listening = state.clients.filter { it.subscribed && it.approved }
-                Line("Bluetooth", if (btOn) "on" + (btName?.let { " · shown as \"$it\"" } ?: "") else "off")
-                Line("Bridge", if (state.running) "running" else "stopped")
-                if (state.running) {
-                    Line("Advertising", if (state.advertising) "yes" else "no")
-                    Line("Computers", if (listening.isEmpty()) "none yet" else listening.joinToString { it.name })
+                Line("Bridge", if (state.running) "running · ${state.transport.label}" else "stopped")
+                if (transport.wifi) {
+                    Line(
+                        "Wi-Fi",
+                        when {
+                            !state.running -> "starts with the bridge"
+                            !state.onWifi -> "not on a Wi-Fi network"
+                            state.wifiListening -> state.wifiAddress ?: "listening"
+                            else -> "starting…"
+                        },
+                    )
+                    if (state.running) state.checkCode?.let { Line("Check code", it) }
                 }
+                if (transport.bluetooth) {
+                    Line("Bluetooth", if (btOn) "on" + (btName?.let { " · shown as \"$it\"" } ?: "") else "off")
+                    if (state.running) Line("Advertising", if (state.advertising) "yes" else "no")
+                }
+                if (state.running) Line("Computers", if (listening.isEmpty()) "none yet" else listening.joinToString { it.name + if (it.wifi) " (Wi-Fi)" else " (Bluetooth)" })
                 Line("Sent", "${state.sent}" + if (state.queued > 0) " · ${state.queued} waiting" else "")
                 if (state.missedWhileStopped > 0) Line("Missed while stopped", "${state.missedWhileStopped}")
                 state.problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Spacer(Modifier.padding(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!btOn) {
+                    if (!btOn && transport.bluetooth) {
                         Button(onClick = { enableBt.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }, enabled = btReady) {
                             Text("Turn on Bluetooth")
                         }
@@ -200,9 +250,14 @@ private fun Screen() {
                         OutlinedButton(onClick = { BridgeService.stop(context) }) { Text("Stop") }
                         Button(onClick = { testPreview = true }) { Text("Send a test SMS") }
                     } else {
-                        Button(onClick = { BridgeService.start(context) }, enabled = btReady) {
+                        Button(onClick = { BridgeService.start(context) }, enabled = btReady || !transport.bluetooth) {
                             Text("Start")
                         }
+                    }
+                }
+                if (state.running && state.transport.wifi) {
+                    OutlinedButton(onClick = { BridgeService.instance?.openPairing() }, enabled = state.wifiListening && state.onWifi) {
+                        Text("Pair a computer over Wi-Fi")
                     }
                 }
             }
@@ -292,7 +347,7 @@ private fun Screen() {
             title = { Text("Send SMS to this computer?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("${c.address} wants to receive every SMS this phone gets while the bridge runs. Allow only your own computer.")
+                    Text("${c.where} (${if (c.wifi) "Wi-Fi" else "Bluetooth"}) wants to receive every SMS this phone gets while the bridge runs. Allow only your own computer.")
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it.take(60) },
@@ -321,7 +376,7 @@ private fun TestSmsDialog(state: BridgeState, onDismiss: () -> Unit) {
     val line = Protocol.smsLine(from, body, now)
     val bytes = line.toByteArray(Charsets.UTF_8)
     // The smallest MTU among the computers decides the most notifications.
-    val mtu = listening.minOfOrNull { it.mtu } ?: 23
+    val mtu = listening.filter { !it.wifi }.minOfOrNull { it.mtu } ?: 23
     val packets = Chunker.split(bytes, Chunker.payloadSize(mtu)).size
     val code = SmsFilter.CODE.find(body)?.value
     val ok = from.isNotBlank() && body.isNotEmpty()
@@ -390,13 +445,17 @@ private fun TestSmsDialog(state: BridgeState, onDismiss: () -> Unit) {
                     when {
                         !state.running -> "The bridge is stopped: Start it first."
                         listening.isEmpty() -> "No computer is listening: the SMS waits up to 2 minutes for one to connect."
-                        else -> "Goes to: " + listening.joinToString { it.name }
+                        else -> "Goes to: " + listening.joinToString { it.name + if (it.wifi) " (Wi-Fi)" else " (Bluetooth)" }
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (warn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                     fontWeight = if (warn) FontWeight.Medium else null,
                 )
-                Text("Sent over Bluetooth (${bytes.size} bytes, $packets notification${if (packets == 1) "" else "s"} at MTU $mtu):", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "The line sent (${bytes.size} bytes" +
+                        (if (listening.any { !it.wifi }) ", over Bluetooth $packets notification${if (packets == 1) "" else "s"} at MTU $mtu" else "") + "):",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
                     Text(
                         line.trimEnd(),
@@ -436,20 +495,28 @@ private fun ConnectionStatus(state: BridgeState, btOn: Boolean) {
     val asking = state.clients.filter { it.subscribed && !it.approved }
     val linking = state.clients.filter { !it.subscribed }
     data class Look(val dot: Color, val title: String, val detail: String)
+    val t = state.transport
     val look = when {
-        !btOn -> Look(c.error, "Not connected", "Bluetooth is off.")
-        state.problem != null -> Look(c.error, "Not connected", state.problem)
         !state.running -> Look(c.outline, "Not connected", "The bridge is stopped: Start it below.")
+        state.problem != null && receiving.isEmpty() -> Look(c.error, "Not connected", state.problem)
+        t == Transport.BLUETOOTH && !btOn -> Look(c.error, "Not connected", "Bluetooth is off.")
+        t == Transport.WIFI && !state.onWifi -> Look(c.error, "Not connected", "Not on Wi-Fi: join a network, or choose Bluetooth.")
         receiving.isNotEmpty() -> Look(
             green,
             "Connected",
-            "SMS go to " + receiving.joinToString { it.name } +
+            "SMS go to " + receiving.joinToString { it.name + if (it.wifi) " over Wi-Fi" else " over Bluetooth" } +
                 if (asking.isNotEmpty()) ". Waiting for approval: " + asking.joinToString { it.name } else "",
         )
         asking.isNotEmpty() -> Look(amber, "Waiting for approval", asking.joinToString { it.name } + " wants the SMS: allow it in the dialog or the notification.")
         linking.isNotEmpty() -> Look(amber, "Connecting…", linking.joinToString { it.name } + " is connected but has not asked for SMS yet.")
+        t.wifi && state.wifiListening && state.onWifi -> Look(
+            c.outline,
+            "Waiting for a computer",
+            "On Wi-Fi at ${state.wifiAddress ?: "this network"}" + (if (t.bluetooth && state.advertising) " and visible over Bluetooth" else "") +
+                ". Pair a computer below, or connect one already paired.",
+        )
         state.advertising -> Look(c.outline, "Waiting for a computer", "Visible over Bluetooth. Connect from the dashboard: Bluetooth in Connections.")
-        else -> Look(c.outline, "Not connected", "Running, but not visible over Bluetooth yet.")
+        else -> Look(c.outline, "Not connected", "Running, but not reachable yet.")
     }
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = look.dot.copy(alpha = 0.12f))) {
         Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -461,6 +528,44 @@ private fun ConnectionStatus(state: BridgeState, btOn: Boolean) {
             }
         }
     }
+}
+
+/**
+ * Pairing over Wi-Fi: the 6-digit code to type on the computer, the check code to compare with the one the computer
+ * shows, the address for computers that cannot find the phone, and the time left. Closes by itself once a computer
+ * pairs (the approval dialog follows) or the 2 minutes are up.
+ */
+@Composable
+private fun PairingDialog(state: BridgeState, p: Pairing) {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(p) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(500)
+        }
+    }
+    val left = ((p.until - now) / 1000).coerceAtLeast(0)
+    AlertDialog(
+        onDismissRequest = {},
+        title = { Text("Pair a computer over Wi-Fi") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("On the computer, choose this phone and type this code:")
+                Text(
+                    p.code.chunked(3).joinToString(" "),
+                    style = MaterialTheme.typography.displaySmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                state.checkCode?.let {
+                    Text("Check that the computer shows the check code $it for this phone. If not, cancel: another device may be pretending to be this phone.")
+                }
+                state.wifiAddress?.let { Text("Phone not listed? Type its address: $it", style = MaterialTheme.typography.bodySmall) }
+                Text("${left / 60}:${"%02d".format(left % 60)} left", style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = { TextButton(onClick = { BridgeService.instance?.closePairing() }) { Text("Cancel") } },
+    )
 }
 
 /** What became of the test SMS: green when every computer got it, red when none did, amber otherwise. */
@@ -499,6 +604,7 @@ private fun Computers(state: BridgeState, prefs: Prefs) {
     var removed by remember { mutableIntStateOf(0) }
     // Read again when computers come, go or are named, and after Remove.
     val approved = remember(state.clients, state.asking, removed) { prefs.approved }
+    val wifiPaired = remember(state.clients, state.asking, removed) { prefs.wifiComputers }
     var requirePairing by remember { mutableStateOf(prefs.requirePairing) }
     Section("Computers") {
         val connected = state.clients
@@ -510,10 +616,25 @@ private fun Computers(state: BridgeState, prefs: Prefs) {
                 else -> "waiting for approval"
             }
             Text("${c.name} · $what", fontWeight = FontWeight.Medium)
-            Text("${c.address} · MTU ${c.mtu}", style = MaterialTheme.typography.bodySmall)
+            Text(if (c.wifi) "Wi-Fi · ${c.where}" else "Bluetooth · ${c.address} · MTU ${c.mtu}", style = MaterialTheme.typography.bodySmall)
+        }
+        if (wifiPaired.isNotEmpty()) {
+            Text("Paired over Wi-Fi", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
+            wifiPaired.forEach { w ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(w.name)
+                        Text(if (w.approved) "allowed" else "waiting for approval", style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = {
+                        BridgeService.instance?.forget("wifi:${w.id}") ?: prefs.forgetWifi(w.id)
+                        removed++
+                    }) { Text("Remove") }
+                }
+            }
         }
         if (approved.isNotEmpty()) {
-            Text("Approved", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
+            Text("Approved over Bluetooth", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
             approved.forEach { (address, name) ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -527,7 +648,7 @@ private fun Computers(state: BridgeState, prefs: Prefs) {
                 }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+        if (state.transport.bluetooth) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
             Column(Modifier.weight(1f)) {
                 Text("Require Bluetooth pairing")
                 Text("Subscribing needs an encrypted, paired link.", style = MaterialTheme.typography.bodySmall)
