@@ -74,6 +74,20 @@ class MainActivity : ComponentActivity() {
             BridgeService.start(this)
         }
         setContent { AppTheme { Surface(Modifier.fillMaxSize()) { Screen() } } }
+        debugTestTrigger(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        debugTestTrigger(intent)
+    }
+
+    /** Debug builds only, for automated checks: adb shell am start -n <pkg>/.MainActivity --ez sendTest true */
+    private fun debugTestTrigger(intent: Intent?) {
+        if (!BuildConfig.DEBUG || intent?.getBooleanExtra("sendTest", false) != true) return
+        intent.removeExtra("sendTest")
+        val body = intent.getStringExtra("body") ?: "Test code 123456"
+        BridgeService.instance?.submit(Sms("SMS Bridge", body, System.currentTimeMillis()), test = true)
     }
 }
 
@@ -259,11 +273,22 @@ private fun Screen() {
     }
 
     state.asking.firstOrNull()?.let { c ->
+        var name by remember(c.address) { mutableStateOf(c.name) }
         AlertDialog(
             onDismissRequest = {},
-            title = { Text("Send SMS to ${c.name}?") },
-            text = { Text("${c.address} wants to receive every SMS this phone gets while the bridge runs. Allow only your own computer.") },
-            confirmButton = { TextButton(onClick = { BridgeService.instance?.approve(c.address, true) }) { Text("Allow") } },
+            title = { Text("Send SMS to this computer?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${c.address} wants to receive every SMS this phone gets while the bridge runs. Allow only your own computer.")
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it.take(60) },
+                        label = { Text("Name it (e.g. Work MacBook)") },
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { BridgeService.instance?.approve(c.address, true, name) }) { Text("Allow") } },
             dismissButton = { TextButton(onClick = { BridgeService.instance?.approve(c.address, false) }) { Text("Deny") } },
         )
     }
@@ -271,7 +296,9 @@ private fun Screen() {
 
 @Composable
 private fun Computers(state: BridgeState, prefs: Prefs) {
-    var approved by remember { mutableStateOf(prefs.approved) }
+    var removed by remember { mutableIntStateOf(0) }
+    // Read again when computers come, go or are named, and after Remove.
+    val approved = remember(state.clients, state.asking, removed) { prefs.approved }
     var requirePairing by remember { mutableStateOf(prefs.requirePairing) }
     Section("Computers") {
         val connected = state.clients
@@ -291,11 +318,11 @@ private fun Computers(state: BridgeState, prefs: Prefs) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(name)
-                        Text(address, style = MaterialTheme.typography.bodySmall)
+                        if (name != address) Text(address, style = MaterialTheme.typography.bodySmall)
                     }
                     TextButton(onClick = {
                         BridgeService.instance?.forget(address) ?: prefs.forget(address)
-                        approved = prefs.approved
+                        removed++
                     }) { Text("Remove") }
                 }
             }
@@ -312,8 +339,6 @@ private fun Computers(state: BridgeState, prefs: Prefs) {
             })
         }
     }
-    // Re-read after an approval from the dialog or the notification.
-    if (state.clients.any { it.approved && it.address !in approved }) approved = prefs.approved
 }
 
 @Composable

@@ -110,7 +110,7 @@ class BridgeService : Service(), GattServer.Listener {
         stopBle()
         Bridge.update { it.copy(bluetoothOn = true, problem = null) }
         val info = { Protocol.info(BuildConfig.VERSION_NAME, deviceName()).toByteArray(Charsets.UTF_8) }
-        gatt = GattServer(this, manager, prefs.requirePairing, info, this).also { it.open() }
+        gatt = GattServer(this, manager, prefs.requirePairing, info, { prefs.approved[it] }, this).also { it.open() }
         advertiser = BleAdvertiser(adapter) { ok, problem ->
             main.post {
                 Bridge.update { it.copy(advertising = ok, problem = problem) }
@@ -135,7 +135,10 @@ class BridgeService : Service(), GattServer.Listener {
     }
 
     override fun onClientsChanged(clients: List<Client>) {
-        Bridge.update { s -> s.copy(clients = clients, asking = s.asking.filter { a -> clients.any { it.address == a.address && it.subscribed } }) }
+        // A busy radio misses the computer's packets and macOS drops the link after 0.72 s: advertise slowly while
+        // a computer is connected (it still advertises, so the computer can reconnect).
+        advertiser?.setFast(clients.isEmpty())
+        Bridge.update { s -> s.copy(clients = clients, asking = s.asking.mapNotNull { a -> clients.find { it.address == a.address && it.subscribed } }) }
         refreshNotification()
     }
 
@@ -150,13 +153,15 @@ class BridgeService : Service(), GattServer.Listener {
         }
     }
 
-    /** The user's answer to "Send SMS to …?". */
-    fun approve(address: String, allow: Boolean) {
+    /** The user's answer to "Send SMS to …?", with the name they gave the computer. */
+    fun approve(address: String, allow: Boolean, name: String? = null) {
         val client = Bridge.state.value.asking.find { it.address == address } ?: Bridge.state.value.clients.find { it.address == address }
         Bridge.update { s -> s.copy(asking = s.asking.filter { it.address != address }) }
         getSystemService(NotificationManager::class.java).cancel(ASK_ID)
         if (allow) {
-            prefs.approve(address, client?.name ?: address)
+            val n = name?.trim()?.takeIf { it.isNotEmpty() }?.take(60) ?: client?.name ?: GattServer.fallbackName(address)
+            prefs.approve(address, n)
+            gatt?.rename(address, n)
             gatt?.setApproved(address, true)
             flushBacklog(address)
         } else {

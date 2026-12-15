@@ -27,6 +27,8 @@ class GattServer(
     private val manager: BluetoothManager,
     private val requirePairing: Boolean,
     private val info: () -> ByteArray,
+    /** The name the user gave a computer, if any. */
+    private val savedName: (address: String) -> String?,
     private val listener: Listener,
 ) {
     interface Listener {
@@ -161,7 +163,15 @@ class GattServer(
         listener.onClientsChanged(clients)
     }
 
-    private fun nameOf(d: BluetoothDevice): String = runCatching { d.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: d.address
+    /**
+     * The user's name for the computer, else the name Android knows (paired devices), else "Computer …F3:1F".
+     * Never ask the computer itself: opening a client link to it makes Android tighten the connection timing and
+     * the Mac's link then drops after a few seconds (supervision timeout).
+     */
+    private fun nameOf(d: BluetoothDevice): String =
+        savedName(d.address) ?: runCatching { d.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallbackName(d.address)
+
+    fun rename(address: String, name: String) = update(address) { it.copy(name = name) }
 
     private val callback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
@@ -231,7 +241,7 @@ class GattServer(
             main.post {
                 val a = device.address
                 if (a !in conns) conns[a] = Conn(device, Client(a, nameOf(device)))
-                update(a) { it.copy(subscribed = on, name = nameOf(device)) }
+                update(a) { it.copy(subscribed = on) }
                 conns[a]?.let { listener.onSubscribed(it.client) }
             }
         }
@@ -239,5 +249,8 @@ class GattServer(
 
     companion object {
         private const val TAG = "SmsBridge"
+
+        /** "Computer …F3:1F" until the real name is known. */
+        fun fallbackName(address: String) = "Computer …" + address.takeLast(5)
     }
 }

@@ -13,6 +13,8 @@ import android.util.Log
 class BleAdvertiser(private val adapter: BluetoothAdapter, private val onResult: (ok: Boolean, problem: String?) -> Unit) {
     private var active = false
     private var withName = true
+    /** Fast (about 10 per second) to be found quickly; slow (about 1 per second) while a computer is connected. */
+    private var fast = true
 
     private val callback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
@@ -38,6 +40,16 @@ class BleAdvertiser(private val adapter: BluetoothAdapter, private val onResult:
         }
     }
 
+    /** Switches between fast and slow advertising; restarts it if it runs. */
+    fun setFast(value: Boolean) {
+        if (value == fast) return
+        fast = value
+        if (active) {
+            stop()
+            start()
+        }
+    }
+
     fun start() {
         val advertiser = adapter.bluetoothLeAdvertiser
         if (advertiser == null || !adapter.isMultipleAdvertisementSupported) {
@@ -45,8 +57,8 @@ class BleAdvertiser(private val adapter: BluetoothAdapter, private val onResult:
             return
         }
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setAdvertiseMode(if (fast) AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY else AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
+            .setTxPowerLevel(if (fast) AdvertiseSettings.ADVERTISE_TX_POWER_HIGH else AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .setConnectable(true)
             .setTimeout(0)
             .build()
