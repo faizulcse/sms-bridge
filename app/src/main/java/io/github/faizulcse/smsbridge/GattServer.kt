@@ -39,7 +39,42 @@ class GattServer(
     }
 
     private class Conn(val device: BluetoothDevice, var client: Client)
-    private class Out(val address: String, val chunk: ByteArray, var tries: Int = 0)
+
+    /**
+     * One line on its way to some computers: how many chunks each still needs, and the first reason one failed.
+     * Reports once, when every computer is done.
+     */
+    private class Job(left: Map<String, Int>, private val names: Map<String, String>, private val onDone: (Delivery) -> Unit) {
+        private val left = left.toMutableMap()
+        private val failed = LinkedHashMap<String, String>()
+        private var reported = false
+
+        fun chunkDone(address: String, error: String?) {
+            if (error != null) failed.putIfAbsent(address, error)
+            val n = (left[address] ?: return) - 1
+            if (n <= 0) left.remove(address) else left[address] = n
+            report()
+        }
+
+        /** Every chunk still due for [address] is lost (it disconnected, or the server closed). */
+        fun lost(address: String, error: String) {
+            if (left.remove(address) != null) failed.putIfAbsent(address, error)
+            report()
+        }
+
+        private fun report() {
+            if (reported || left.isNotEmpty()) return
+            reported = true
+            onDone(
+                Delivery(
+                    delivered = names.filterKeys { it !in failed }.values.toList(),
+                    failed = failed.map { (a, why) -> (names[a] ?: a) to why },
+                ),
+            )
+        }
+    }
+
+    private class Out(val address: String, val chunk: ByteArray, val job: Job?, var tries: Int = 0)
 
     private val main = Handler(Looper.getMainLooper())
     private var server: BluetoothGattServer? = null
@@ -79,6 +114,7 @@ class GattServer(
 
     fun close() {
         main.removeCallbacksAndMessages(null)
+        (outbox + listOfNotNull(inFlight)).forEach { it.job?.lost(it.address, "the bridge stopped") }
         outbox.clear()
         inFlight = null
         server?.let { s ->
@@ -102,11 +138,17 @@ class GattServer(
         conns[address]?.let { server?.cancelConnection(it.device) }
     }
 
-    /** Queues [line] for every approved, subscribed computer; returns how many. */
-    fun send(line: String): Int {
+    /**
+     * Queues [line] for every approved, subscribed computer; returns how many. [onDone], if given, hears on the main
+     * thread which computers got every chunk and why the others did not (only when there was at least one).
+     */
+    fun send(line: String, onDone: ((Delivery) -> Unit)? = null): Int {
         val bytes = line.toByteArray(Charsets.UTF_8)
         val targets = conns.values.filter { it.client.subscribed && it.client.approved }
-        for (t in targets) sendTo(t, bytes)
+        if (targets.isEmpty()) return 0
+        val chunks = targets.associate { it.client.address to Chunker.split(bytes, Chunker.payloadSize(it.client.mtu)) }
+        val job = onDone?.let { cb -> Job(chunks.mapValues { it.value.size }, targets.associate { it.client.address to it.client.name }, cb) }
+        for (t in targets) chunks.getValue(t.client.address).forEach { outbox.addLast(Out(t.client.address, it, job)) }
         pump()
         return targets.size
     }
@@ -117,7 +159,7 @@ class GattServer(
     }
 
     private fun sendTo(c: Conn, bytes: ByteArray) {
-        for (chunk in Chunker.split(bytes, Chunker.payloadSize(c.client.mtu))) outbox.addLast(Out(c.client.address, chunk))
+        for (chunk in Chunker.split(bytes, Chunker.payloadSize(c.client.mtu))) outbox.addLast(Out(c.client.address, chunk, null))
     }
 
     private fun pump() {
@@ -125,11 +167,16 @@ class GattServer(
         val s = server ?: return
         while (true) {
             val next = outbox.removeFirstOrNull() ?: return
-            val conn = conns[next.address] ?: continue
+            val conn = conns[next.address]
+            if (conn == null) {
+                next.job?.chunkDone(next.address, "it disconnected")
+                continue
+            }
             if (!notify(s, conn.device, next.chunk)) {
                 // The stack is busy: try the same chunk again shortly.
                 if (++next.tries > 20) {
                     Log.w(TAG, "dropped a chunk for ${next.address} after 20 tries")
+                    next.job?.chunkDone(next.address, "Bluetooth refused to send (busy)")
                     continue
                 }
                 outbox.addFirst(next)
@@ -139,7 +186,14 @@ class GattServer(
             inFlight = next
             val seq = ++sendSeq
             // If onNotificationSent never comes (the link dropped), go on anyway.
-            main.postDelayed({ if (seq == sendSeq && inFlight != null) { inFlight = null; pump() } }, 2000)
+            main.postDelayed({
+                val stuck = inFlight
+                if (seq == sendSeq && stuck != null) {
+                    inFlight = null
+                    stuck.job?.chunkDone(stuck.address, "no answer from Bluetooth in 2 s")
+                    pump()
+                }
+            }, 2000)
             return
         }
     }
@@ -186,6 +240,8 @@ class GattServer(
                     Log.i(TAG, "connected: $a")
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     conns.remove(a)
+                    (outbox.filter { it.address == a } + listOfNotNull(inFlight?.takeIf { it.address == a }))
+                        .forEach { it.job?.lost(a, "it disconnected") }
                     outbox.removeAll { it.address == a }
                     if (inFlight?.address == a) inFlight = null
                     Log.i(TAG, "disconnected: $a")
@@ -201,8 +257,10 @@ class GattServer(
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
             main.post {
-                if (inFlight?.address == device.address) {
+                val done = inFlight
+                if (done?.address == device.address) {
                     inFlight = null
+                    done.job?.chunkDone(done.address, if (status == BluetoothGatt.GATT_SUCCESS) null else "Bluetooth error $status")
                     pump()
                 }
             }

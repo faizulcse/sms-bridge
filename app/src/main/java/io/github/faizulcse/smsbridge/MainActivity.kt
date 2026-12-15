@@ -19,6 +19,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -58,7 +63,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -86,8 +96,8 @@ class MainActivity : ComponentActivity() {
     private fun debugTestTrigger(intent: Intent?) {
         if (!BuildConfig.DEBUG || intent?.getBooleanExtra("sendTest", false) != true) return
         intent.removeExtra("sendTest")
-        val body = intent.getStringExtra("body") ?: "Test code 123456"
-        BridgeService.instance?.submit(Sms("SMS Bridge", body, System.currentTimeMillis()), test = true)
+        val body = intent.getStringExtra("body") ?: TEST_BODY
+        BridgeService.instance?.submit(Sms(TEST_FROM, body, System.currentTimeMillis()), test = true)
     }
 }
 
@@ -151,6 +161,9 @@ private fun Screen() {
     val batteryExempt = remember(tick) {
         context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
     }
+    // Send a test SMS opens a preview first; nothing is sent until Send.
+    var testPreview by remember { mutableStateOf(false) }
+    if (testPreview) TestSmsDialog(state, onDismiss = { testPreview = false })
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
@@ -161,6 +174,8 @@ private fun Screen() {
             Text("SMS Bridge", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
             Text("Passes this phone's SMS to computers over Bluetooth LE.", style = MaterialTheme.typography.bodyMedium)
         }
+
+        item { ConnectionStatus(state, btOn) }
 
         item {
             Section("Status") {
@@ -183,9 +198,7 @@ private fun Screen() {
                     }
                     if (state.running) {
                         OutlinedButton(onClick = { BridgeService.stop(context) }) { Text("Stop") }
-                        Button(onClick = {
-                            BridgeService.instance?.submit(Sms("SMS Bridge", "Test code 123456", System.currentTimeMillis()), test = true)
-                        }) { Text("Send a test SMS") }
+                        Button(onClick = { testPreview = true }) { Text("Send a test SMS") }
                     } else {
                         Button(onClick = { BridgeService.start(context) }, enabled = btReady) {
                             Text("Start")
@@ -293,6 +306,193 @@ private fun Screen() {
         )
     }
 }
+
+/**
+ * The test SMS before it goes: sender and text (editable, prefilled), how it will look, who gets it and the exact
+ * line sent over Bluetooth. Send passes it on like a real SMS, without the filter.
+ */
+@Composable
+private fun TestSmsDialog(state: BridgeState, onDismiss: () -> Unit) {
+    var from by remember { mutableStateOf(TEST_FROM) }
+    var body by remember { mutableStateOf(TEST_BODY) }
+    val now = remember { System.currentTimeMillis() }
+    val context = LocalContext.current
+    val listening = state.clients.filter { it.subscribed && it.approved }
+    val line = Protocol.smsLine(from, body, now)
+    val bytes = line.toByteArray(Charsets.UTF_8)
+    // The smallest MTU among the computers decides the most notifications.
+    val mtu = listening.minOfOrNull { it.mtu } ?: 23
+    val packets = Chunker.split(bytes, Chunker.payloadSize(mtu)).size
+    val code = SmsFilter.CODE.find(body)?.value
+    val ok = from.isNotBlank() && body.isNotEmpty()
+    // null: not sent yet; Sending: waiting for every computer to get it or fail; else the outcome.
+    var outcome by remember { mutableStateOf<TestOutcome?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    val send = {
+        val service = BridgeService.instance
+        if (service == null) {
+            outcome = TestOutcome.Failed("The bridge is not running: Start it first.")
+        } else {
+            sending = true
+            outcome = null
+            service.submit(Sms(from.trim(), body, System.currentTimeMillis()), test = true) {
+                sending = false
+                outcome = it
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Send a test SMS") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                outcome?.let { TestResult(it) }
+                OutlinedTextField(
+                    value = from,
+                    onValueChange = { from = it.take(Protocol.MAX_FROM) },
+                    label = { Text("From") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it.take(Protocol.MAX_BODY) },
+                    label = { Text("Message") },
+                    supportingText = { Text("${body.length} / ${Protocol.MAX_BODY}") },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Text("Preview", style = MaterialTheme.typography.titleSmall)
+                Surface(
+                    shape = RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row {
+                            Text(from.trim().ifEmpty { "unknown" }, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Text(DateFormat.getTimeFormat(context).format(Date(now)), style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text(body.ifEmpty { "(empty)" }, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            if (code != null) "Code a client finds by default: $code" else "No 4–8 digit code: a client looking for one finds nothing.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (code != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+
+                val warn = !state.running || listening.isEmpty()
+                Text(
+                    when {
+                        !state.running -> "The bridge is stopped: Start it first."
+                        listening.isEmpty() -> "No computer is listening: the SMS waits up to 2 minutes for one to connect."
+                        else -> "Goes to: " + listening.joinToString { it.name }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (warn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    fontWeight = if (warn) FontWeight.Medium else null,
+                )
+                Text("Sent over Bluetooth (${bytes.size} bytes, $packets notification${if (packets == 1) "" else "s"} at MTU $mtu):", style = MaterialTheme.typography.bodySmall)
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        line.trimEnd(),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 6,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(8.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                sending -> TextButton(onClick = {}, enabled = false) { Text("Sending…") }
+                outcome is TestOutcome.Sent -> TextButton(onClick = onDismiss) { Text("Done") }
+                else -> TextButton(enabled = ok && state.running, onClick = send) { Text(if (outcome == null) "Send" else "Try again") }
+            }
+        },
+        dismissButton = {
+            if (outcome !is TestOutcome.Sent) TextButton(onClick = onDismiss) { Text(if (outcome == null) "Cancel" else "Close") }
+        },
+    )
+}
+
+/**
+ * The link at a glance, at the top of the screen: green when a computer receives the SMS, amber while one is connected
+ * but not receiving yet (not approved, or not subscribed), grey while waiting for one, red when the bridge cannot work.
+ */
+@Composable
+private fun ConnectionStatus(state: BridgeState, btOn: Boolean) {
+    val c = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val green = if (dark) Color(0xFF81C784) else Color(0xFF2E7D32)
+    val amber = if (dark) Color(0xFFFFB74D) else Color(0xFFB26A00)
+    val receiving = state.clients.filter { it.subscribed && it.approved }
+    val asking = state.clients.filter { it.subscribed && !it.approved }
+    val linking = state.clients.filter { !it.subscribed }
+    data class Look(val dot: Color, val title: String, val detail: String)
+    val look = when {
+        !btOn -> Look(c.error, "Not connected", "Bluetooth is off.")
+        state.problem != null -> Look(c.error, "Not connected", state.problem)
+        !state.running -> Look(c.outline, "Not connected", "The bridge is stopped: Start it below.")
+        receiving.isNotEmpty() -> Look(
+            green,
+            "Connected",
+            "SMS go to " + receiving.joinToString { it.name } +
+                if (asking.isNotEmpty()) ". Waiting for approval: " + asking.joinToString { it.name } else "",
+        )
+        asking.isNotEmpty() -> Look(amber, "Waiting for approval", asking.joinToString { it.name } + " wants the SMS: allow it in the dialog or the notification.")
+        linking.isNotEmpty() -> Look(amber, "Connecting…", linking.joinToString { it.name } + " is connected but has not asked for SMS yet.")
+        state.advertising -> Look(c.outline, "Waiting for a computer", "Visible over Bluetooth. Connect from the dashboard: Bluetooth in Connections.")
+        else -> Look(c.outline, "Not connected", "Running, but not visible over Bluetooth yet.")
+    }
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = look.dot.copy(alpha = 0.12f))) {
+        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(14.dp).background(look.dot, CircleShape))
+            Column(Modifier.weight(1f)) {
+                // Grey is for the dot only: the title stays readable.
+                Text(look.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = if (look.dot == c.outline) c.onSurface else look.dot)
+                Text(look.detail, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+}
+
+/** What became of the test SMS: green when every computer got it, red when none did, amber otherwise. */
+@Composable
+private fun TestResult(o: TestOutcome) {
+    val c = MaterialTheme.colorScheme
+    val (title, detail, bg, fg) = when (o) {
+        is TestOutcome.Sent -> Quad("Sent", "Delivered to " + o.to.joinToString() + ".", c.primaryContainer, c.onPrimaryContainer)
+        is TestOutcome.Partly -> Quad(
+            "Sent to some computers only",
+            "Delivered to ${o.to.joinToString()}.\nNot delivered: " + o.failed.joinToString("; ") { "${it.first} (${it.second})" },
+            c.tertiaryContainer, c.onTertiaryContainer,
+        )
+        TestOutcome.Queued -> Quad(
+            "Not sent: no computer is listening",
+            "It is queued and goes out if a computer connects and is approved within 2 minutes. Connect from the dashboard (Bluetooth in Connections).",
+            c.tertiaryContainer, c.onTertiaryContainer,
+        )
+        is TestOutcome.Failed -> Quad("Could not send the test SMS", o.why, c.errorContainer, c.onErrorContainer)
+    }
+    Surface(color = bg, contentColor = fg, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, fontWeight = FontWeight.SemiBold)
+            Text(detail, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+private const val TEST_FROM = "SMS Bridge"
+private const val TEST_BODY = "Test code 123456"
 
 @Composable
 private fun Computers(state: BridgeState, prefs: Prefs) {

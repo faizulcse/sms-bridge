@@ -16,6 +16,19 @@ data class Client(
 
 data class Recent(val from: String, val at: Long, val status: String)
 
+/** What became of one SMS sent over Bluetooth: names of the computers that got it, and (name, why) for the others. */
+data class Delivery(val delivered: List<String>, val failed: List<Pair<String, String>>)
+
+/** What became of a test SMS, for the dialog that sent it. */
+sealed interface TestOutcome {
+    data class Sent(val to: List<String>) : TestOutcome
+    /** Some got it, some did not. */
+    data class Partly(val to: List<String>, val failed: List<Pair<String, String>>) : TestOutcome
+    /** No computer listening: kept in the backlog for when one connects. */
+    data object Queued : TestOutcome
+    data class Failed(val why: String) : TestOutcome
+}
+
 data class BridgeState(
     val running: Boolean = false,
     val bluetoothOn: Boolean = false,

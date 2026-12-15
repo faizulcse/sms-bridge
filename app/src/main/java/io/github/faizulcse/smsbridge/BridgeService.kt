@@ -201,14 +201,36 @@ class BridgeService : Service(), GattServer.Listener {
     // --- SMS -------------------------------------------------------------------------------------------------------
 
     /** Passes one SMS on, or keeps it for 2 minutes if no approved computer listens. [test]: skips the filter. */
-    fun submit(sms: Sms, test: Boolean = false) {
+    /**
+     * Passes an SMS on to the computers (a test one skips the filter). [onTest], for the test dialog, hears what became
+     * of it once every computer got it or failed: Recent then shows the outcome too.
+     */
+    fun submit(sms: Sms, test: Boolean = false, onTest: ((TestOutcome) -> Unit)? = null) {
         // Never the text: sender and length only.
         Log.i(TAG, "SMS from ${sms.from}, ${sms.body.length} chars")
         if (!test && !prefs.filter.accepts(sms.from, sms.body)) {
             Bridge.addRecent(Recent(sms.from, sms.at, "skipped by the filter"))
             return
         }
-        val n = gatt?.send(Protocol.smsLine(sms.from, sms.body, sms.at)) ?: 0
+        val g = gatt
+        if (g == null) {
+            onTest?.invoke(TestOutcome.Failed("Bluetooth is not ready: the bridge has no GATT server. Stop and Start it."))
+            return
+        }
+        val n = g.send(Protocol.smsLine(sms.from, sms.body, sms.at)) { d ->
+            if (onTest == null) return@send
+            when {
+                d.failed.isEmpty() -> onTest(TestOutcome.Sent(d.delivered))
+                d.delivered.isEmpty() -> {
+                    Bridge.addRecent(Recent(sms.from, sms.at, "not delivered: " + d.failed.joinToString { "${it.first}: ${it.second}" }))
+                    onTest(TestOutcome.Failed(d.failed.joinToString("\n") { "${it.first}: ${it.second}" }))
+                }
+                else -> {
+                    Bridge.addRecent(Recent(sms.from, sms.at, "not delivered to " + d.failed.joinToString { it.first }))
+                    onTest(TestOutcome.Partly(d.delivered, d.failed))
+                }
+            }
+        }
         if (n > 0) {
             Bridge.update { it.copy(sent = it.sent + 1) }
             Bridge.addRecent(Recent(sms.from, sms.at, if (n == 1) "sent" else "sent to $n computers"))
@@ -216,6 +238,7 @@ class BridgeService : Service(), GattServer.Listener {
             backlog.add(sms, System.currentTimeMillis())
             Bridge.update { it.copy(queued = backlog.size) }
             Bridge.addRecent(Recent(sms.from, sms.at, "queued: no computer listening"))
+            onTest?.invoke(TestOutcome.Queued)
         }
     }
 
