@@ -40,6 +40,10 @@ class GattServer(
 
     private class Conn(val device: BluetoothDevice, var client: Client)
 
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun paired(device: BluetoothDevice) = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+
     /**
      * One line on its way to some computers: how many chunks each still needs, and the first reason one failed.
      * Reports once, when every computer is done.
@@ -241,6 +245,11 @@ class GattServer(
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     if (a !in conns) conns[a] = Conn(device, Client(a, nameOf(device)))
                     Log.i(TAG, "connected: $a")
+                    if (a in pairedSubscribed && paired(device)) {
+                        update(a) { it.copy(subscribed = true) }
+                        conns[a]?.let { listener.onSubscribed(it.client) }
+                        Log.i(TAG, "subscribed again (paired): $a")
+                    }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     conns.remove(a)
                     (outbox.filter { it.address == a } + listOfNotNull(inFlight?.takeIf { it.address == a }))
@@ -303,12 +312,19 @@ class GattServer(
                 val a = device.address
                 if (a !in conns) conns[a] = Conn(device, Client(a, nameOf(device)))
                 update(a) { it.copy(subscribed = on) }
+                if (on && paired(device)) pairedSubscribed += a else pairedSubscribed -= a
                 conns[a]?.let { listener.onSubscribed(it.client) }
             }
         }
     }
 
     companion object {
+        /**
+         * Paired computers that turned SMS notifications on. Bluetooth keeps a paired client's subscription across
+         * links, and the computer relies on it: after Stop and Start (Android keeps the computer's link up, so it
+         * never subscribes again) or a reconnect, such a computer gets SMS again without writing the CCCD.
+         */
+        private val pairedSubscribed = mutableSetOf<String>()
         private const val TAG = "SmsBridge"
 
         /** "Computer …F3:1F" until the real name is known. */

@@ -374,6 +374,14 @@ History, USB, adb Wi-Fi and Bluetooth.
 - **Android 17 local network permission:** apps targeting it will need a
   runtime permission for LAN access. Not needed at `targetSdk 36`; revisit
   when raising it.
+- **Bluetooth after Stop and Start (checked 2026-12-16, Redmi + MacBook):**
+  the phone comes back with a new Bluetooth address, which a Mac (so Chrome)
+  does not recognise unless the two are paired. Paired, the Mac does find it
+  again, but it also asks for a classic Bluetooth pairing at once, which the
+  phone shows as a notification; unanswered for 30 s, Android drops the
+  whole pairing. So pairing stays off by default and Bluetooth needs one
+  Connect after the app restarts; Wi-Fi comes back by itself. Kept: a paired
+  computer's subscription survives Stop and Start (`pairedSubscribed`).
 - **Decided:** Wi-Fi is the default transport; **Connect over** lets the
   user choose Bluetooth instead. Never both at once.
 - **Existing installs** start on Wi-Fi too after the update: a Bluetooth

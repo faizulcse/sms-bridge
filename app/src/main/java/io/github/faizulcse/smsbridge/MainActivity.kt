@@ -651,7 +651,11 @@ private fun Computers(state: BridgeState, prefs: Prefs) {
         if (state.transport.bluetooth) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
             Column(Modifier.weight(1f)) {
                 Text("Require Bluetooth pairing")
-                Text("Subscribing needs an encrypted, paired link.", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "Subscribing needs an encrypted, paired link. Off is better with a Mac: after Stop and Start the Mac " +
+                        "asks to pair again, and the pairing is lost unless that is accepted within 30 s.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             Switch(checked = requirePairing, onCheckedChange = {
                 requirePairing = it
