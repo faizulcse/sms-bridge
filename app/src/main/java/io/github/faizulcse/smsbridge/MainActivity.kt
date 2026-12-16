@@ -20,6 +20,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -178,165 +180,177 @@ private fun Screen() {
     if (testPreview) TestSmsDialog(state, onDismiss = { testPreview = false })
     state.pairing?.let { PairingDialog(state, it) }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
+    // The title stays at the top; the cards scroll under it.
+    Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp)) {
             Text("SMS Bridge", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
             Text("Passes this phone's SMS to your computers over Wi-Fi or Bluetooth LE.", style = MaterialTheme.typography.bodyMedium)
         }
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item { ConnectionStatus(state, btOn) }
 
-        item { ConnectionStatus(state, btOn) }
-
-        item {
-            Section("Connect over") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Transport.entries.forEach { t ->
-                        FilterChip(
-                            selected = transport == t,
-                            onClick = {
-                                transport = t
-                                BridgeService.instance?.applyTransport(t) ?: run { prefs.connectOver = t }
-                            },
-                            label = { Text(t.label + if (t == Transport.WIFI) " (default)" else "") },
-                            leadingIcon = if (transport == t) ({ Text("✓") }) else null,
-                        )
+            item {
+                Section("Connect over") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Transport.entries.forEach { t ->
+                            FilterChip(
+                                selected = transport == t,
+                                onClick = {
+                                    transport = t
+                                    BridgeService.instance?.applyTransport(t) ?: run { prefs.connectOver = t }
+                                },
+                                label = { Text(t.label + if (t == Transport.WIFI) " (default)" else "") },
+                                leadingIcon = if (transport == t) ({ Text("✓") }) else null,
+                            )
+                        }
                     }
-                }
-                Text(
-                    "One at a time. " + when (transport) {
-                        Transport.WIFI -> "Computers on the same Wi-Fi network pair once with a code. No Bluetooth needed."
-                        Transport.BLUETOOTH -> "Computers nearby connect over Bluetooth LE (Chrome or Edge, from the dashboard)."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-
-        item {
-            Section("Status") {
-                val listening = state.clients.filter { it.subscribed && it.approved }
-                Line("Bridge", if (state.running) "running · ${state.transport.label}" else "stopped")
-                if (transport.wifi) {
-                    Line(
-                        "Wi-Fi",
-                        when {
-                            !state.running -> "starts with the bridge"
-                            !state.onWifi -> "not on a Wi-Fi network"
-                            state.wifiListening -> state.wifiAddress ?: "listening"
-                            else -> "starting…"
+                    Text(
+                        "One at a time. " + when (transport) {
+                            Transport.WIFI -> "Computers on the same Wi-Fi network pair once with a code. No Bluetooth needed."
+                            Transport.BLUETOOTH -> "Computers nearby connect over Bluetooth LE (Chrome or Edge, from the dashboard)."
                         },
+                        style = MaterialTheme.typography.bodySmall,
                     )
-                    if (state.running) state.checkCode?.let { Line("Check code", it) }
-                }
-                if (transport.bluetooth) {
-                    Line("Bluetooth", if (btOn) "on" + (btName?.let { " · shown as \"$it\"" } ?: "") else "off")
-                    if (state.running) Line("Advertising", if (state.advertising) "yes" else "no")
-                }
-                if (state.running) Line("Computers", if (listening.isEmpty()) "none yet" else listening.joinToString { it.name + if (it.wifi) " (Wi-Fi)" else " (Bluetooth)" })
-                Line("Sent", "${state.sent}" + if (state.queued > 0) " · ${state.queued} waiting" else "")
-                if (state.missedWhileStopped > 0) Line("Missed while stopped", "${state.missedWhileStopped}")
-                state.problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                Spacer(Modifier.padding(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!btOn && transport.bluetooth) {
-                        Button(onClick = { enableBt.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }, enabled = btReady) {
-                            Text("Turn on Bluetooth")
-                        }
-                    }
-                    if (state.running) {
-                        OutlinedButton(onClick = { BridgeService.stop(context) }) { Text("Stop") }
-                        Button(onClick = { testPreview = true }) { Text("Send a test SMS") }
-                    } else {
-                        Button(onClick = { BridgeService.start(context) }, enabled = btReady || !transport.bluetooth) {
-                            Text("Start")
-                        }
-                    }
-                }
-                if (state.running && state.transport.wifi) {
-                    OutlinedButton(onClick = { BridgeService.instance?.openPairing() }, enabled = state.wifiListening && state.onWifi) {
-                        Text("Pair a computer over Wi-Fi")
-                    }
                 }
             }
-        }
 
-        if (missing.isNotEmpty() || !batteryExempt) {
             item {
-                Section("Permissions") {
-                    missing.forEach { (_, why) -> Text("• $why") }
-                    if (missing.isNotEmpty()) {
-                        Button(onClick = { askPermissions.launch(missing.map { it.first }.toTypedArray()) }) { Text("Grant") }
-                        OutlinedButton(onClick = { tryStart(context, appDetails(context)) }) { Text("Open app settings") }
+                Section("Status") {
+                    val listening = state.clients.filter { it.subscribed && it.approved }
+                    Line("Bridge", if (state.running) "running · ${state.transport.label}" else "stopped")
+                    if (transport.wifi) {
+                        Line(
+                            "Wi-Fi",
+                            when {
+                                !state.running -> "starts with the bridge"
+                                !state.onWifi -> "not on a Wi-Fi network"
+                                state.wifiListening -> state.wifiAddress ?: "listening"
+                                else -> "starting…"
+                            },
+                        )
+                        if (state.running) state.checkCode?.let { Line("Check code", it) }
                     }
-                    if (!batteryExempt) {
-                        Text("• Battery optimisation is on: Android may stop the bridge with the screen off.")
-                        @SuppressLint("BatteryLife")
-                        val req = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
-                        OutlinedButton(onClick = { tryStart(context, req, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }) {
-                            Text("Don't optimise")
+                    if (transport.bluetooth) {
+                        Line("Bluetooth", if (btOn) "on" + (btName?.let { " · shown as \"$it\"" } ?: "") else "off")
+                        if (state.running) Line("Advertising", if (state.advertising) "yes" else "no")
+                    }
+                    if (state.running) Line("Computers", if (listening.isEmpty()) "none yet" else listening.joinToString { it.name + if (it.wifi) " (Wi-Fi)" else " (Bluetooth)" })
+                    Line("Sent", "${state.sent}" + if (state.queued > 0) " · ${state.queued} waiting" else "")
+                    if (state.missedWhileStopped > 0) Line("Missed while stopped", "${state.missedWhileStopped}")
+                    state.problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    Spacer(Modifier.padding(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!btOn && transport.bluetooth) {
+                            Button(onClick = { enableBt.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }, enabled = btReady) {
+                                Text("Turn on Bluetooth")
+                            }
+                        }
+                        if (state.running) {
+                            OutlinedButton(onClick = { BridgeService.stop(context) }) { Text("Stop") }
+                            Button(onClick = { testPreview = true }) { Text("Send a test SMS") }
+                        } else {
+                            Button(onClick = { BridgeService.start(context) }, enabled = btReady || !transport.bluetooth) {
+                                Text("Start")
+                            }
+                        }
+                    }
+                    if (state.running && state.transport.wifi) {
+                        OutlinedButton(onClick = { BridgeService.instance?.openPairing() }, enabled = state.wifiListening && state.onWifi) {
+                            Text("Pair a computer over Wi-Fi")
                         }
                     }
                 }
             }
-        }
 
-        if (isXiaomi) {
+            if (missing.isNotEmpty() || !batteryExempt) {
+                item {
+                    Section("Permissions") {
+                        missing.forEach { (_, why) -> Text("• $why") }
+                        if (missing.isNotEmpty()) {
+                            Button(onClick = { askPermissions.launch(missing.map { it.first }.toTypedArray()) }) { Text("Grant") }
+                            OutlinedButton(onClick = { tryStart(context, appDetails(context)) }) { Text("Open app settings") }
+                        }
+                        if (!batteryExempt) {
+                            Text("• Battery optimisation is on: Android may stop the bridge with the screen off.")
+                            @SuppressLint("BatteryLife")
+                            val req = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+                            OutlinedButton(onClick = { tryStart(context, req, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }) {
+                                Text("Don't optimise")
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
-                Section("Xiaomi / Redmi settings") {
-                    Text("MIUI and HyperOS add their own limits. Set each once:")
-                    Text("1. Autostart: on, so SMS reach the app.")
+                // Many phone makers stop apps in the background; the shortcuts open Xiaomi's own screens on Xiaomi,
+                // App info elsewhere.
+                FoldSection("Phone settings", "set once") {
+                    Text("Many phones (Xiaomi, Samsung, OnePlus, Oppo, Vivo, Huawei…) stop apps in the background. Set each once:")
+                    Text("1. Autostart or background start: allowed, so SMS reach the app.")
                     OutlinedButton(onClick = {
-                        tryStart(
-                            context,
-                            Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
-                            appDetails(context),
-                        )
-                    }) { Text("Autostart") }
-                    Text("2. Other permissions: allow \"Service SMS\" / \"Read SMS notifications\" if listed (OTP messages are often service SMS).")
+                        if (isXiaomi) {
+                            tryStart(
+                                context,
+                                Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                                appDetails(context),
+                            )
+                        } else {
+                            tryStart(context, appDetails(context))
+                        }
+                    }) { Text(if (isXiaomi) "Autostart" else "App info") }
+                    Text("2. Battery: \"Unrestricted\" or \"No restrictions\" (App info → Battery).")
                     OutlinedButton(onClick = {
-                        tryStart(
-                            context,
-                            Intent("miui.intent.action.APP_PERM_EDITOR").setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity").putExtra("extra_pkgname", context.packageName),
-                            Intent("miui.intent.action.APP_PERM_EDITOR").putExtra("extra_pkgname", context.packageName),
-                            appDetails(context),
-                        )
-                    }) { Text("Other permissions") }
-                    Text("3. Battery saver: \"No restrictions\" (App info → Battery saver).")
-                    OutlinedButton(onClick = {
-                        tryStart(
-                            context,
-                            Intent("miui.intent.action.HIDDEN_APPS_CONFIG_ACTIVITY").putExtra("package_name", context.packageName).putExtra("package_label", "SMS Bridge"),
-                            appDetails(context),
-                        )
-                    }) { Text("Battery saver") }
-                    Text("4. Lock the app in Recents (long-press its card → lock) so cleaning does not close it.")
+                        if (isXiaomi) {
+                            tryStart(
+                                context,
+                                Intent("miui.intent.action.HIDDEN_APPS_CONFIG_ACTIVITY").putExtra("package_name", context.packageName).putExtra("package_label", "SMS Bridge"),
+                                appDetails(context),
+                            )
+                        } else {
+                            tryStart(context, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), appDetails(context))
+                        }
+                    }) { Text("Battery") }
+                    if (isXiaomi) {
+                        Text("3. Other permissions: allow \"Service SMS\" / \"Read SMS notifications\" if listed (OTP messages are often service SMS).")
+                        OutlinedButton(onClick = {
+                            tryStart(
+                                context,
+                                Intent("miui.intent.action.APP_PERM_EDITOR").setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity").putExtra("extra_pkgname", context.packageName),
+                                Intent("miui.intent.action.APP_PERM_EDITOR").putExtra("extra_pkgname", context.packageName),
+                                appDetails(context),
+                            )
+                        }) { Text("Other permissions") }
+                    }
+                    Text("${if (isXiaomi) 4 else 3}. Lock the app in Recents (long-press its card → lock), where the phone offers it, so cleaning does not close it.")
                 }
             }
-        }
 
-        item { Computers(state, prefs) }
-        item { FilterSection(prefs) }
+            item { Computers(state, prefs) }
+            item { FilterSection(prefs) }
 
-        item {
-            Section("Recent") {
-                if (state.recent.isEmpty()) Text("Nothing yet. The text of messages is never shown or kept.")
-                state.recent.forEach { r ->
-                    Row(Modifier.fillMaxWidth()) {
-                        Text(DateFormat.getTimeFormat(context).format(Date(r.at)), Modifier.width(64.dp), style = MaterialTheme.typography.bodySmall)
-                        Column {
-                            Text(r.from, fontWeight = FontWeight.Medium)
-                            Text(r.status, style = MaterialTheme.typography.bodySmall)
+            item {
+                FoldSection("Recent", if (state.recent.isEmpty()) "nothing yet" else "${state.recent.size} SMS") {
+                    if (state.recent.isEmpty()) Text("Nothing yet. The text of messages is never shown or kept.")
+                    state.recent.forEach { r ->
+                        Row(Modifier.fillMaxWidth()) {
+                            Text(DateFormat.getTimeFormat(context).format(Date(r.at)), Modifier.width(64.dp), style = MaterialTheme.typography.bodySmall)
+                            Column {
+                                Text(r.from, fontWeight = FontWeight.Medium)
+                                Text(r.status, style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
                 }
             }
-        }
 
-        item {
-            Text("Version ${BuildConfig.VERSION_NAME} · protocol ${Protocol.VERSION}", style = MaterialTheme.typography.bodySmall)
+            item {
+                Text("Version ${BuildConfig.VERSION_NAME} · protocol ${Protocol.VERSION}", style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 
@@ -606,7 +620,12 @@ private fun Computers(state: BridgeState, prefs: Prefs) {
     val approved = remember(state.clients, state.asking, removed) { prefs.approved }
     val wifiPaired = remember(state.clients, state.asking, removed) { prefs.wifiComputers }
     var requirePairing by remember { mutableStateOf(prefs.requirePairing) }
-    Section("Computers") {
+    val summary = when {
+        state.clients.isNotEmpty() -> "${state.clients.size} connected"
+        approved.size + wifiPaired.size > 0 -> "${approved.size + wifiPaired.size} known"
+        else -> "none yet"
+    }
+    FoldSection("Computers", summary) {
         val connected = state.clients
         if (connected.isEmpty()) Text("None connected.")
         connected.forEach { c ->
@@ -669,7 +688,11 @@ private fun Computers(state: BridgeState, prefs: Prefs) {
 @Composable
 private fun FilterSection(prefs: Prefs) {
     var filter by remember { mutableStateOf(prefs.filter) }
-    Section("Filter") {
+    val summary = listOfNotNull(
+        filter.senders.trim().takeIf { it.isNotEmpty() }?.let { "senders: ${it.take(18)}${if (it.length > 18) "…" else ""}" },
+        "codes only".takeIf { filter.codesOnly },
+    ).joinToString(" · ").ifEmpty { "every SMS" }
+    FoldSection("Filter", summary) {
         Text("By default every SMS is passed on.", style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(
             value = filter.senders,
@@ -691,6 +714,25 @@ private fun Section(title: String, content: @Composable () -> Unit) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium)
             content()
+        }
+    }
+}
+
+/** A Section that starts folded: the title row (with [summary]) opens and closes it. Kept across rotation. */
+@Composable
+private fun FoldSection(title: String, summary: String? = null, content: @Composable () -> Unit) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.fillMaxWidth().clickable(onClickLabel = if (open) "Fold" else "Open") { open = !open },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(if (open) "▾" else "▸", style = MaterialTheme.typography.titleMedium, modifier = Modifier.width(22.dp))
+                Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (summary != null && !open) Text(summary, style = MaterialTheme.typography.bodySmall)
+            }
+            if (open) content()
         }
     }
 }
