@@ -417,14 +417,15 @@ private fun TestSmsDialog(state: BridgeState, onDismiss: () -> Unit) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 outcome?.let { TestResult(it) }
-                OutlinedTextField(
+                // Editable until it is sent; then the preview below shows what went.
+                if (!sending && outcome == null) OutlinedTextField(
                     value = from,
                     onValueChange = { from = it.take(Protocol.MAX_FROM) },
                     label = { Text("From") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
+                if (!sending && outcome == null) OutlinedTextField(
                     value = body,
                     onValueChange = { body = it.take(Protocol.MAX_BODY) },
                     label = { Text("Message") },
