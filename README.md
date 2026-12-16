@@ -15,9 +15,15 @@ One connection type at a time: choose it under **Connect over**.
 
 ## Install
 
-Android 8.0 (API 26) or later. Build the APK (see [Build](#build)) or take
-one from a release, then install it with `adb install app-debug.apk` or by
-opening the file on the phone (allow installing from that source).
+Android 8.0 (API 26) or later. Download
+**[the latest APK](https://github.com/faizulcse/sms-bridge/releases/latest/download/app-release.apk)**
+([all releases](https://github.com/faizulcse/sms-bridge/releases)), or build
+it yourself (see [Build](#build)). Install it by opening the file on the
+phone (allow installing from that source), or with `adb install app-release.apk`.
+
+A debug build you made yourself is signed with another key: uninstall it
+before installing a release (that also removes its settings and paired
+computers).
 
 Open the app and tap **Start**. It asks for:
 
@@ -76,6 +82,11 @@ JDK 17 and the Android SDK (`local.properties` with `sdk.dir`, or
 ./gradlew testDebugUnitTest assembleDebug
 # app/build/outputs/apk/debug/app-debug.apk
 ```
+
+A signed release build needs a keystore: copy `keystore.properties.example`
+to `keystore.properties` (git ignores it), fill it in, then run
+`./gradlew assembleRelease` (`app/build/outputs/apk/release/app-release.apk`).
+Without it, the release APK comes out unsigned.
 
 Debug builds also accept two adb shortcuts for scripted checks:
 `adb shell am start -n io.github.faizulcse.smsbridge/.MainActivity --ez sendTest true`
